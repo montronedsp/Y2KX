@@ -272,12 +272,15 @@ def mux(raw_pipe, audio, out, start, dur, w, h, fps, crf):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--audio", required=True)
-    ap.add_argument("--out", default=os.path.join(HERE, "helix_story.mp4"))
+    ap.add_argument("--out", default=None,
+                    help="default: helix_story.mp4, or helix_story_full.mp4")
     ap.add_argument("--dur", default="30",
                     help="seconds, or 'full' for the entire track")
     ap.add_argument("--fps", type=int, default=30)
-    ap.add_argument("--w", type=int, default=1080)
-    ap.add_argument("--h", type=int, default=1920)
+    ap.add_argument("--w", type=int, default=None,
+                    help="default: 1080 (story) / 1920 (full)")
+    ap.add_argument("--h", type=int, default=None,
+                    help="default: 1920 (story) / 1080 (full)")
     ap.add_argument("--ss", type=int, default=2, help="supersample factor")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--start", type=float, default=None,
@@ -286,8 +289,6 @@ def main():
     ap.add_argument("--sync", default=os.path.join(HERE, "sync.bin"))
     args = ap.parse_args()
 
-    if args.w % 2 or args.h % 2:
-        sys.exit("error: width/height must be even")
     if not os.path.exists(RENDER_BIN):
         sys.exit("error: ./render missing - run `make` first")
 
@@ -297,6 +298,18 @@ def main():
     else:
         dur = float(args.dur)
         full = False
+
+    # full track = 16:9 landscape; story = 9:16 portrait
+    if args.w is None:
+        args.w = 1920 if full else 1080
+    if args.h is None:
+        args.h = 1080 if full else 1920
+    if args.out is None:
+        args.out = os.path.join(
+            HERE, "helix_story_full.mp4" if full else "helix_story.mp4")
+
+    if args.w % 2 or args.h % 2:
+        sys.exit("error: width/height must be even")
     fps = args.fps
     nframes = int(round(dur * fps))
     sr = 22050

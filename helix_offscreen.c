@@ -20,6 +20,12 @@
 #define DISSOLVE_TAU   0.655  /* exponential fade time constant          */
 #define PHRASE_BEATS   8      /* new pattern every 8 beats (2 bars 4/4)  */
 #define MAX_LOOPS      2.0    /* cap on draw-progress overshoot          */
+#define PAD            0.90   /* pattern fills this fraction of the frame */
+
+#define BLOOM_DIV      4      /* bloom downsample factor                 */
+#define BLOOM_THRESH   16.0   /* ignore pixels darker than this          */
+#define BLOOM_STR      0.55   /* bloom add strength                      */
+#define GRAIN_AMP      2      /* +/- dither to avoid banding             */
 
 enum { MODE_HELIX = 0, MODE_TRIG = 1 };
 
@@ -34,6 +40,12 @@ struct HelixState {
   int out_w, out_h, ss;
   int fps;
   int age_gate;                /* protected age during dissolve, frames */
+
+  double xscale, yscale;       /* circular pattern -> elliptical framing */
+
+  /* bloom scratch (at BLOOM_DIV downscale of the output) */
+  int bw, bh;
+  float *bloom_a, *bloom_b;
 
   int mode;
 
@@ -119,9 +131,13 @@ plot (HelixState *st, int x, int y, const uint8_t col[3])
   unsigned char *p;
   if (x < 0 || y < 0 || x >= st->aw || y >= st->ah) return;
   p = st->acc + ((size_t) y * st->aw + x) * 3;
-  p[0] = col[0];
-  p[1] = col[1];
-  p[2] = col[2];
+  /* additive: crossings and overlaps glow brighter (neon look) */
+  {
+    int r = p[0] + col[0], g = p[1] + col[1], b = p[2] + col[2];
+    p[0] = (unsigned char) (r > 255 ? 255 : r);
+    p[1] = (unsigned char) (g > 255 ? 255 : g);
+    p[2] = (unsigned char) (b > 255 ? 255 : b);
+  }
   st->age[(size_t) y * st->aw + x] = 0;
 }
 
@@ -212,8 +228,8 @@ helix_step (HelixState *st)
 {
   int xmid = st->width / 2;
   int ymid = st->height / 2;
-  double r1 = st->radius1 * st->breath;
-  double r2 = st->radius2 * st->breath;
+  double r1 = st->radius1 * st->breath * st->xscale;
+  double r2 = st->radius2 * st->breath * st->yscale;
   uint8_t col[3];
   int tmp;
 
@@ -238,8 +254,8 @@ helix_step (HelixState *st)
 static void
 trig_step (HelixState *st)
 {
-  int xmid = (int) (st->width / 2 * 0.90 * st->breath);
-  int ymid = (int) (st->height / 2 * 0.90 * st->breath);
+  double rx = st->width / 2 * PAD * st->breath;
+  double ry = st->height / 2 * PAD * st->breath;
   int cx = st->width / 2, cy = st->height / 2;
   uint8_t col[3];
   int tmp;
@@ -247,10 +263,10 @@ trig_step (HelixState *st)
 
 #define pmod(x,y) (tmp=((x) % (y)), (tmp >= 0 ? tmp : (tmp + (y))))
   line_color (st, col);
-  st->x1 = (st->sins [pmod(angle * st->factor1, 360)] * xmid) + cx;
-  st->y1 = (st->coss [pmod(angle * st->factor1, 360)] * ymid) + cy;
-  st->x2 = (st->sins [pmod(angle * st->factor2 + st->offset, 360)] * xmid) + cx;
-  st->y2 = (st->coss [pmod(angle * st->factor2 + st->offset, 360)] * ymid) + cy;
+  st->x1 = (st->sins [pmod(angle * st->factor1, 360)] * rx) + cx;
+  st->y1 = (st->coss [pmod(angle * st->factor1, 360)] * ry) + cy;
+  st->x2 = (st->sins [pmod(angle * st->factor2 + st->offset, 360)] * rx) + cx;
+  st->y2 = (st->coss [pmod(angle * st->factor2 + st->offset, 360)] * ry) + cy;
   draw_line (st, st->x1, st->y1, st->x2, st->y2, st->ss * 2, col);
 #undef pmod
 
@@ -278,7 +294,7 @@ random_helix_params (HelixState *st)
   int radius;
   double divisor;
 
-  radius = (int) (min2 (st->width, st->height) / 2 * 0.86);
+  radius = min2 (st->width, st->height) / 2;   /* PAD applied via xscale */
 
   st->i = 0;
   st->d_angle = 0;
@@ -362,8 +378,8 @@ begin_layer (HelixState *st)
 #define pmod(x,y) (tmp=((x) % (y)), (tmp >= 0 ? tmp : (tmp + (y))))
     if (st->mode == MODE_HELIX)
       {
-        double r1 = st->radius1 * st->breath;
-        double r2 = st->radius2 * st->breath;
+        double r1 = st->radius1 * st->breath * st->xscale;
+        double r2 = st->radius2 * st->breath * st->yscale;
         st->x1 = xmid + (r1 * st->sins [pmod ((st->angle * st->factor1), 360)]);
         st->y1 = ymid + (r2 * st->coss [pmod ((st->angle * st->factor2), 360)]);
         st->x2 = xmid + (r2 * st->sins [pmod ((st->angle * st->factor3), 360)]);
@@ -402,8 +418,6 @@ helix_create (int out_w, int out_h, int ss, uint32_t seed, int fps)
   st->ah = out_h * ss;
   st->width = st->aw;
   st->height = st->ah;
-  st->width = st->aw;
-  st->height = st->ah;
   st->acc = (unsigned char *) calloc ((size_t) st->aw * st->ah, 3);
   st->age = (uint16_t *) malloc ((size_t) st->aw * st->ah * sizeof (uint16_t));
   if (!st->acc || !st->age)
@@ -412,6 +426,28 @@ helix_create (int out_w, int out_h, int ss, uint32_t seed, int fps)
       return 0;
     }
   memset (st->age, 0xFF, (size_t) st->aw * st->ah * sizeof (uint16_t));
+
+  /* elliptical framing: pattern fills PAD of the frame in both axes */
+  {
+    double base = min2 (st->width, st->height) / 2.0;
+    st->xscale = (st->width / 2.0 * PAD) / base;
+    st->yscale = (st->height / 2.0 * PAD) / base;
+  }
+
+  /* bloom scratch at BLOOM_DIV downscale of the output */
+  st->bw = out_w / BLOOM_DIV;
+  st->bh = out_h / BLOOM_DIV;
+  if (st->bw > 1 && st->bh > 1)
+    {
+      size_t bn = (size_t) st->bw * st->bh * 3;
+      st->bloom_a = (float *) malloc (bn * sizeof (float));
+      st->bloom_b = (float *) malloc (bn * sizeof (float));
+      if (!st->bloom_a || !st->bloom_b)
+        {
+          helix_destroy (st);
+          return 0;
+        }
+    }
 
   st->rng = seed ? (uint64_t) seed * 0x9E3779B97F4A7C15ULL + 1
                  : 0x853C49E6748FEA9BULL;
@@ -435,6 +471,8 @@ helix_destroy (HelixState *st)
   if (!st) return;
   if (st->acc) free (st->acc);
   if (st->age) free (st->age);
+  if (st->bloom_a) free (st->bloom_a);
+  if (st->bloom_b) free (st->bloom_b);
   free (st);
 }
 
@@ -514,6 +552,122 @@ helix_advance (HelixState *st, double dt, const SyncFrame *sf)
     }
 }
 
+/* ------------------------------------------------------- screen-space bloom
+ * Downsample the finished frame, blur, add back: lines get a soft halo. */
+
+static void
+add_bloom (HelixState *st, uint8_t *out, double strength)
+{
+  int W = st->out_w, H = st->out_h;
+  int bw = st->bw, bh = st->bh;
+  float *a = st->bloom_a, *b = st->bloom_b;
+  int x, y, c, pass;
+
+  if (!a || !b || bw < 2 || bh < 2) return;
+
+  /* downsample (BLOOM_DIV x BLOOM_DIV box) with a soft threshold */
+  for (y = 0; y < bh; y++)
+    for (x = 0; x < bw; x++)
+      {
+        int x0 = x * BLOOM_DIV, x1 = x0 + BLOOM_DIV;
+        int y0 = y * BLOOM_DIV, y1 = y0 + BLOOM_DIV;
+        double s[3] = { 0, 0, 0 };
+        int n, yy, xx;
+        if (x1 > W) x1 = W;
+        if (y1 > H) y1 = H;
+        n = (x1 - x0) * (y1 - y0);
+        if (n <= 0) continue;
+        for (yy = y0; yy < y1; yy++)
+          for (xx = x0; xx < x1; xx++)
+            {
+              const uint8_t *p = out + ((size_t) yy * W + xx) * 3;
+              s[0] += p[0]; s[1] += p[1]; s[2] += p[2];
+            }
+        for (c = 0; c < 3; c++)
+          {
+            double v = s[c] / n - BLOOM_THRESH;
+            a[(y * bw + x) * 3 + c] = v > 0 ? (float) v : 0.0f;
+          }
+      }
+
+  /* two box-blur iterations (radius 3), horizontal then vertical */
+  for (pass = 0; pass < 2; pass++)
+    {
+      for (y = 0; y < bh; y++)
+        for (x = 0; x < bw; x++)
+          for (c = 0; c < 3; c++)
+            {
+              float sum = 0; int n = 0, k;
+              for (k = -3; k <= 3; k++)
+                {
+                  int xx = x + k;
+                  if (xx < 0 || xx >= bw) continue;
+                  sum += a[(y * bw + xx) * 3 + c];
+                  n++;
+                }
+              b[(y * bw + x) * 3 + c] = sum / n;
+            }
+      for (y = 0; y < bh; y++)
+        for (x = 0; x < bw; x++)
+          for (c = 0; c < 3; c++)
+            {
+              float sum = 0; int n = 0, k;
+              for (k = -3; k <= 3; k++)
+                {
+                  int yy = y + k;
+                  if (yy < 0 || yy >= bh) continue;
+                  sum += b[(yy * bw + x) * 3 + c];
+                  n++;
+                }
+              a[(y * bw + x) * 3 + c] = sum / n;
+            }
+    }
+
+  /* bilinear upsample and add */
+  for (y = 0; y < H; y++)
+    {
+      double fy = ((y + 0.5) * bh / (double) H) - 0.5;
+      int y0 = (int) fy; double wy = fy - y0;
+      uint8_t *row = out + (size_t) y * W * 3;
+      if (y0 < 0) { y0 = 0; wy = 0; }
+      if (y0 > bh - 2) { y0 = bh - 2; wy = 1; }
+      for (x = 0; x < W; x++)
+        {
+          double fx = ((x + 0.5) * bw / (double) W) - 0.5;
+          int x0 = (int) fx; double wx = fx - x0;
+          double bl[3];
+          int c2;
+          if (x0 < 0) { x0 = 0; wx = 0; }
+          if (x0 > bw - 2) { x0 = bw - 2; wx = 1; }
+          for (c2 = 0; c2 < 3; c2++)
+            {
+              float v00 = a[((y0) * bw + (x0)) * 3 + c2];
+              float v10 = a[((y0) * bw + (x0 + 1)) * 3 + c2];
+              float v01 = a[((y0 + 1) * bw + (x0)) * 3 + c2];
+              float v11 = a[((y0 + 1) * bw + (x0 + 1)) * 3 + c2];
+              bl[c2] = v00 * (1 - wx) * (1 - wy) + v10 * wx * (1 - wy)
+                     + v01 * (1 - wx) * wy       + v11 * wx * wy;
+            }
+          for (c2 = 0; c2 < 3; c2++)
+            {
+              double v = row[x * 3 + c2] + strength * bl[c2];
+              row[x * 3 + c2] = (uint8_t) (v > 255.0 ? 255.0 : v);
+            }
+        }
+    }
+}
+
+static inline uint32_t
+hash32 (uint32_t x)
+{
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+
 /* ---------------------------------------------------------------- compose */
 
 void
@@ -529,17 +683,21 @@ helix_compose (HelixState *st, const SyncFrame *sf, double t, uint8_t *out)
   double gr, gg, gb, flash;
   float onset = sf ? sf->onset : 0.0f;
   float beat  = sf ? sf->beat  : 0.0f;
+  float bass  = sf ? sf->bass  : 0.0f;
+  float mid   = sf ? sf->mid   : 0.0f;
+  int frame_i;
 
   z = 1.0 + 0.030 * beat + 0.012 * onset + 0.008 * sin (t * 0.7);
   th = 0.020 * sin (t * 0.30) + 0.012 * sin (t * 0.80) + 0.010 * onset;
 
-  gr = 1.0 + 0.22 * (sf ? sf->bass : 0.0f);
-  gg = 1.0 + 0.10 * (sf ? sf->mid  : 0.0f);
+  gr = 1.0 + 0.22 * bass;
+  gg = 1.0 + 0.10 * mid;
   gb = 1.0 + 0.22 * (sf ? sf->high : 0.0f);
   flash = 0.40 * onset + 0.30 * beat;
 
   c = cos (th);
   s = sin (th);
+  frame_i = (int) (t * st->fps + 0.5);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -558,6 +716,7 @@ helix_compose (HelixState *st, const SyncFrame *sf, double t, uint8_t *out)
           double r = 0, g = 0, b = 0;
           int ix, iy;
           double fx, fy;
+          double dxn, dyn, d2, glow, vig;
 
           if (sx >= 0 && sy >= 0 && sx <= AW - 1 && sy <= AH - 1)
             {
@@ -586,9 +745,26 @@ helix_compose (HelixState *st, const SyncFrame *sf, double t, uint8_t *out)
           g *= gg;
           b *= gb;
 
+          /* ambient background: soft radial glow, warmer with the bass */
+          dxn = (x + 0.5) / W * 2.0 - 1.0;
+          dyn = (y + 0.5) / H * 2.0 - 1.0;
+          d2 = dxn * dxn + dyn * dyn;             /* 0 center .. 2 corner */
+          glow = 1.0 - d2 * 0.5;
+          if (glow < 0) glow = 0;
+          glow *= glow;
+          r += glow * (5.0 + 16.0 * bass);
+          g += glow * (5.0 + 7.0 * mid);
+          b += glow * (10.0 + 16.0 * (1.0 - bass));
+
+          /* vignette */
+          vig = 1.0 / (1.0 + 0.30 * d2);
+          r *= vig;
+          g *= vig;
+          b *= vig;
+
           if (flash > 0)
             {
-              /* content-weighted flash: lines pop, black stays black */
+              /* content-weighted flash: lines pop, background stays moody */
               double luma = (r * 0.299 + g * 0.587 + b * 0.114) / 255.0;
               double f = flash * (0.10 + 0.90 * luma) * 255.0;
               r += f;
@@ -599,6 +775,27 @@ helix_compose (HelixState *st, const SyncFrame *sf, double t, uint8_t *out)
           row[x * 3 + 0] = (uint8_t) (r > 255.0 ? 255.0 : r);
           row[x * 3 + 1] = (uint8_t) (g > 255.0 ? 255.0 : g);
           row[x * 3 + 2] = (uint8_t) (b > 255.0 ? 255.0 : b);
+        }
+    }
+
+  add_bloom (st, out, BLOOM_STR);
+
+  /* fine grain: dithers gradients, keeps H.264 from banding */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for (y = 0; y < H; y++)
+    {
+      int x;
+      uint8_t *row = out + (size_t) y * W * 3;
+      for (x = 0; x < W; x++)
+        {
+          int n = (int) (hash32 ((uint32_t) (x * 1973 ^ y * 9277
+                                             ^ frame_i * 26699)) % 5) - 2;
+          int v;
+          v = row[x * 3 + 0] + n; row[x * 3 + 0] = (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v);
+          v = row[x * 3 + 1] + n; row[x * 3 + 1] = (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v);
+          v = row[x * 3 + 2] + n; row[x * 3 + 2] = (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v);
         }
     }
 }
