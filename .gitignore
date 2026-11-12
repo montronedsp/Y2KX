@@ -1,0 +1,14 @@
+# build artifacts
+render
+*.o
+
+# generated timeline / frames / video
+sync.bin
+*.raw
+*.rgb
+*.mp4
+*.png
+
+# logs
+*.log
+nohup.out
