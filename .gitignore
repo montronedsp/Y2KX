@@ -1,5 +1,6 @@
 # build artifacts
 render
+render_xspiro
 *.o
 
 # generated timeline / frames / video
