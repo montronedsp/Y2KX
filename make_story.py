@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Instagram Story video from XScreenSaver's helix hack, synced to music.
+"""Instagram Story video from XScreenSaver hacks, synced to music.
 
 Pipeline:
   1. pick an audio start (auto, avoiding silent intros)
   2. beat/onset analysis (numpy only)  -> sync.bin timeline
-  3. C renderer (helix port)           -> raw RGB24 frames on a pipe
+  3. C renderer (hack port)            -> raw RGB24 frames on a pipe
   4. ffmpeg                            -> 1080x1920 H.264 + AAC .mp4
+
+Hacks: helix (default), xspiro
 """
 
 import argparse
@@ -24,7 +26,10 @@ HDR_SIZE = struct.calcsize(HDR_FMT)
 FRM_SIZE = struct.calcsize(FRM_FMT)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RENDER_BIN = os.path.join(HERE, "render")
+RENDER_BINS = {
+    "helix": os.path.join(HERE, "render"),
+    "xspiro": os.path.join(HERE, "render_xspiro"),
+}
 
 
 def run(cmd, **kw):
@@ -272,8 +277,10 @@ def mux(raw_pipe, audio, out, start, dur, w, h, fps, crf):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--audio", required=True)
+    ap.add_argument("--hack", choices=sorted(RENDER_BINS), default="helix",
+                    help="which xscreensaver hack to render")
     ap.add_argument("--out", default=None,
-                    help="default: helix_story.mp4, or helix_story_full.mp4")
+                    help="default: <hack>_story.mp4 or <hack>_story_full.mp4")
     ap.add_argument("--dur", default="30",
                     help="seconds, or 'full' for the entire track")
     ap.add_argument("--fps", type=int, default=30)
@@ -289,8 +296,9 @@ def main():
     ap.add_argument("--sync", default=os.path.join(HERE, "sync.bin"))
     args = ap.parse_args()
 
-    if not os.path.exists(RENDER_BIN):
-        sys.exit("error: ./render missing - run `make` first")
+    render_bin = RENDER_BINS[args.hack]
+    if not os.path.exists(render_bin):
+        sys.exit(f"error: {render_bin} missing - run `make` first")
 
     if str(args.dur).lower() == "full":
         dur = probe_duration(args.audio)
@@ -306,7 +314,8 @@ def main():
         args.h = 1080 if full else 1920
     if args.out is None:
         args.out = os.path.join(
-            HERE, "helix_story_full.mp4" if full else "helix_story.mp4")
+            HERE, f"{args.hack}_story_full.mp4" if full
+            else f"{args.hack}_story.mp4")
 
     if args.w % 2 or args.h % 2:
         sys.exit("error: width/height must be even")
@@ -334,7 +343,7 @@ def main():
     print(f"[3/4] wrote {args.sync} ({HDR_SIZE + nframes * FRM_SIZE} bytes), "
           f"rendering {nframes} frames...")
 
-    rp = subprocess.Popen([RENDER_BIN, "--sync", args.sync],
+    rp = subprocess.Popen([render_bin, "--sync", args.sync],
                           stdout=subprocess.PIPE)
     mp = mux(rp.stdout, args.audio, args.out, start, dur,
              args.w, args.h, fps, args.crf)
